@@ -1,0 +1,10 @@
+# AIBL data is access-controlled: never commit it
+Data-Set/
+*.csv
+
+# R / knitting outputs
+.Rhistory
+.RData
+.Rproj.user/
+*_cache/
+*_files/

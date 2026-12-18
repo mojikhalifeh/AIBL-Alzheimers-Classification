@@ -1,0 +1,928 @@
+---
+title: "HC vs Non-HC Classification on the AIBL Dataset"
+author: "Mojgan Khalifeh"
+output:
+  html_document:
+    df_print: paged
+  pdf_document: default
+---
+
+Machine learning pipeline that separates healthy controls (HC) from participants with
+mild cognitive impairment or Alzheimer's disease (Non-HC) using baseline AIBL data.
+Place the eight AIBL baseline CSV files in `./Data-Set/` before knitting.
+
+```{r}
+
+#install.packages("dplyr")   
+library(dplyr)
+
+#install.packages("tidyverse")
+library(tidyverse)
+
+library(purrr)
+
+#install.packages('caret')
+library(caret)
+
+#install.packages("psych")
+library(psych)
+
+#install.packages("ggplot2")
+#install.packages("ggfortify")
+
+library(ggplot2)
+library(ggfortify)
+
+#install.packages("pROC")
+library(pROC)
+
+library(corrplot)
+library(tidyr)
+library(e1071)
+library(randomForest)
+
+```
+
+# Step 1 - Load all CSVs
+
+```{r}
+#Load all data sets 
+demo <- read.csv("./Data-Set/aibl_ptdemog_01-Jun-2018.csv")
+medhist <- read.csv("./Data-Set/aibl_medhist_01-Jun-2018.csv")
+apoe <- read.csv("./Data-Set/aibl_apoeres_01-Jun-2018.csv")
+lab <- read.csv("./Data-Set/aibl_labdata_01-Jun-2018.csv")
+cdr <- read.csv("./Data-Set/aibl_cdr_01-Jun-2018.csv")
+mmse <- read.csv("./Data-Set/aibl_mmse_01-Jun-2018.csv")
+neuro <- read.csv("./Data-Set/aibl_neurobat_01-Jun-2018.csv")
+dx <- read.csv("./Data-Set/aibl_pdxconv_01-Jun-2018.csv")
+
+dim(demo)
+dim(medhist)
+dim(apoe)
+dim(lab)
+dim(cdr)
+dim(mmse)
+dim(neuro)
+dim(dx)
+
+```
+#Step 2 - Merge all datasets to one
+
+```{r}
+
+#Merge (cdr,mmse,neuro)
+by_cols4 <- c("RID", "VISCODE", "SITEID","EXAMDATE")
+
+df3 <- cdr %>%
+  merge(mmse, by=by_cols4, all.x=TRUE) %>%
+  merge(neuro, by=by_cols4, all.x=TRUE)
+
+
+by_cols <- c("RID", "VISCODE", "SITEID")
+
+#Merge all data sets
+
+df <- demo %>%
+  merge(medhist, by=by_cols , all.x=TRUE) %>%
+  merge(apoe, by=by_cols, all.x=TRUE) %>%
+  merge(lab, by=by_cols, all.x=TRUE) %>%
+  merge(dx, by=by_cols, all.x=TRUE) %>%
+  merge(df3, by=by_cols, all.x=TRUE) 
+
+# check duplicated row 
+
+df %>% 
+  group_by(RID, VISCODE, SITEID) %>% 
+  filter(n() > 1)
+
+# Final Data set
+
+dim(df)
+head(df)
+
+```
+
+
+
+```{r}
+
+colnames(df)
+
+```
+
+# Step 3 — Replace AIBL missing codes (-4) with NA
+
+```{r}
+
+#Filter baseline only
+df <- df[df$VISCODE == "bl", ]
+
+# Replace AIBL missing-value codes (-4) with NA across all numeric columns
+df[sapply(df, is.numeric)] <- lapply(df[sapply(df, is.numeric)], 
+                                     function(x) ifelse(x == -4, NA, x))
+
+
+# Check whether any numeric column contains the value -1 or 999, which may indicate additional missing-value codes
+
+#sapply(df, function(x) sum(x == -1, na.rm = TRUE))
+#sapply(df, function(x) sum(x == 999, na.rm = TRUE))
+
+# Answer: No occurrences of -1 or 999 were found in any numeric column; the only missing-value code present in the dataset is -4.
+
+```
+
+# Step 4— Compute AGE using EXAMDATE and PTDOB
+
+```{r}
+# The original EXAMDATE value in row 23 contained an incorrect year ("3013"),
+# which is not plausible based on the AIBL study timeline (data collected 2006–2014).
+# By comparing this record with related fields APTESTDT,
+# it became clear that the intended year was 2013, not 3013.
+# Therefore, the date was corrected to maintain data integrity.
+
+df[23, "EXAMDATE"] <- "02/27/2013"
+```
+
+
+```{r}
+#Create AGE
+
+# Extract birth year from PTDOB (format like "/1925")
+df$BIRTH_YEAR <- as.numeric(gsub("[^0-9]", "", df$PTDOB))
+
+# Convert EXAMDATE to Date format
+
+df$EXAMDATE_date <- as.Date(df$EXAMDATE, format = "%m/%d/%Y")
+
+# Extract exam year
+df$EXAM_YEAR <- as.numeric(format(df$EXAMDATE_date, "%Y"))
+
+# Compute age at the time of examination
+df$AGE <- as.numeric(df$EXAM_YEAR - df$BIRTH_YEAR)
+
+
+```
+
+# Step 5 — Create LABEL (HC vs Non‑HC)
+
+```{r}
+
+# Remove invalid or missing diagnosis codes
+df <- df[!is.na(df$DXCURREN) & df$DXCURREN != 7, ]
+
+# Convert diagnosis to factor
+df$DXCURREN <- as.factor(df$DXCURREN)
+
+# Create binary label: HC vs Non-HC
+df$LABEL <- ifelse(df$DXCURREN == 1, "HC", "Non-HC")
+df$LABEL <- factor(df$LABEL, levels = c("HC", "Non-HC"))
+
+
+```
+
+
+
+# Step 6 — Removing ID, date, and intermediate transformation columns
+
+
+```{r}
+
+# Remove ID columns, visit codes, and site identifiers
+df <- df[, !(names(df) %in% c(
+  "RID",        # Unique subject ID (not useful for ML)
+  "VISCODE",    # Visit code (all baseline, no variance)
+  "SITEID"      # Site identifier (not a biological feature)
+))]
+
+# Remove date-related columns
+df <- df[, !(names(df) %in% c(
+  "PTDOB",        # Raw birth date string
+  "APTESTDT",
+  "EXAMDATE",      # Raw exam date string
+  "EXAMDATE_date", # Converted exam date
+  "DXCURREN"       # Convert To LABEL
+))]
+
+# Remove intermediate transformation columns
+df <- df[, !(names(df) %in% c(
+  "BIRTH_YEAR",   # Extracted birth year
+  "EXAM_YEAR"     # Extracted exam year
+))]
+
+```
+
+
+# Step 7 — Check missing values 
+
+
+```{r}
+#print missing value and N/A
+na_count    <- colSums(is.na(df))
+na_percent  <- colMeans(is.na(df)) * 100
+na_table    <- data.frame(variable = names(df),
+                          na_count = na_count,
+                          na_percent = na_percent)
+
+print(na_table)
+
+
+```
+
+# Step 8 - Recalculate missing values 
+
+```{r}
+
+# Remove the column with excessive missing values (> 35%)
+df <- df[, !(names(df) %in% c("MH16SMOK"))]
+
+# Identify numeric columns
+numeric_cols <- sapply(df, is.numeric)
+
+# Median imputation for numeric columns
+for (col in names(df)[numeric_cols]) {
+  df[[col]][is.na(df[[col]])] <- median(df[[col]], na.rm = TRUE)
+}
+
+
+# Final check
+#print missing value and N/A
+na_count    <- colSums(is.na(df))
+na_percent  <- colMeans(is.na(df)) * 100
+na_table    <- data.frame(variable = names(df),
+                          na_count = na_count,
+                          na_percent = na_percent)
+
+print(na_table)
+
+
+```
+
+
+```{r }
+describe(df)
+
+```
+
+
+```{r}
+# Convert the LABEL and PTGENDER into a factor for modeling
+df$LABEL <- as.factor(df$LABEL)
+df$PTGENDER <- as.factor(df$PTGENDER)
+
+```
+
+# Step 9 - Distribution plots
+
+```{r }
+
+#Distribution plots
+
+ggplot(df, aes(x = LABEL, fill = LABEL)) +
+  geom_bar() +
+  scale_fill_manual(values = c("red", "blue")) +
+  labs(title = "Target Distribution", x = "Class", y = "Count") +
+  theme_minimal()
+
+
+```
+
+
+# Step 10 - Correlation between columns 
+```{r }
+
+
+df_numeric <- df[, sapply(df, is.numeric)]
+corrplot(cor(df_numeric), method = "color")
+
+
+```
+
+# Step 10 - Remove highly correlated features (correlation > 0.80)
+
+```{r }
+
+# Select only numeric columns for correlation analysis
+numeric_data <- df[, sapply(df, is.numeric)]
+
+# Compute correlation matrix
+cor_matrix <- cor(numeric_data, use = "pairwise.complete.obs")
+
+# Find highly correlated pairs (absolute correlation > 0.80)
+high_cor_pairs <- findCorrelation(cor_matrix, cutoff = 0.80, names = TRUE)
+
+# Print the list of columns to be removed
+high_cor_pairs
+
+# Remove the highly correlated columns from the modelling dataset
+df_clean <- df[, !(names(df) %in% high_cor_pairs)]
+dim(df_clean)
+df_numeric <- df_clean[, sapply(df_clean, is.numeric)]
+corrplot(cor(df_numeric), method = "color")
+
+table(df_clean$LABEL)
+
+```
+
+
+
+# Step 11 - all columns vs LABEL
+
+```{r }
+
+
+df_long <- df_clean %>%
+  pivot_longer(cols = where(is.numeric),
+               names_to = "variable",
+               values_to = "value")
+
+ggplot(df_long, aes(x = LABEL, y = value, fill = LABEL)) +
+  geom_boxplot() +
+  facet_wrap(~ variable, scales = "free_y") +
+  theme_minimal()
+
+
+
+```
+
+# Step 12 - ggplot2 df_clean and AGE
+
+```{r }
+
+ggplot(df_clean, aes(x = AGE, fill = LABEL)) +
+  geom_density(alpha = 0.4) +
+  scale_fill_manual(values = c("red", "blue")) +
+  labs(title = "Age Distribution by Diagnosis Group",
+       x = "Age (years)",
+       y = "Density") +
+  theme_minimal(base_size = 14)
+
+
+```
+
+
+
+# Step 13 - PCA Plot 
+
+```{r }
+df_numeric <- df_clean[, sapply(df_clean, is.numeric)]
+pca <- prcomp(df_numeric, scale. = TRUE)
+autoplot(pca, data = df_clean, colour = "LABEL") +
+  scale_color_manual(values = c("red", "blue")) +
+  ggtitle("PCA of Cognitive and Demographic Features") +
+  theme_minimal(base_size = 14)
+
+
+```
+# Step 14 - split train and test data set
+
+```{r }
+# split the data set to train and test
+
+set.seed(255)
+
+train_index <- createDataPartition(df_clean$LABEL, p = 0.8, list = FALSE)
+
+train_data <- df_clean[train_index, ]
+test_data  <- df_clean[-train_index, ]
+
+# Check class distribution 
+
+prop.table(table(train_data$LABEL))
+prop.table(table(test_data$LABEL))
+
+```
+
+
+# Step 15 - standardize numeric features
+
+```{r}
+# Create a pre-processing object to standardize numeric features:
+preProc <- preProcess(train_data, method = c("center", "scale"))
+train_scaled <- predict(preProc, train_data)
+test_scaled  <- predict(preProc, test_data)
+
+```
+
+# Step 15 - Create Model
+# Logistic Regression Model
+```{r}
+set.seed(255)
+
+# 10-fold Cross Validation 
+
+ctrl <- trainControl(method = "cv", number = 10)
+
+# -------------------------------
+# 1. Fit Logistic Regression Model with 10-fold CV
+# -------------------------------
+
+model_log <- train(LABEL ~ ., 
+                     data = train_scaled,
+                     method = "glm",
+                     family = "binomial",
+                     trControl = ctrl)
+
+
+model_log 
+
+# -------------------------------
+# 2. Predict on Test Data
+# -------------------------------
+
+prob_log <- predict(model_log, 
+                    newdata = test_scaled, 
+                    type = "prob")
+
+prob_log <- prob_log[ , "Non-HC"]
+
+# Convert probabilities to class labels using 0.5 threshold
+pred_log <- ifelse(prob_log > 0.5, "Non-HC", "HC")
+
+# Convert to factor with same levels as LABEL
+pred_log <- factor(pred_log, levels = levels(test_scaled$LABEL))
+
+# -------------------------------
+# 3. ROC Curves
+# -------------------------------
+roc_log <- roc(test_scaled$LABEL, prob_log)
+
+plot(roc_log, col = "blue", lwd = 2, main = "ROC Curves for Logistic")
+auc(roc_log)
+
+# -------------------------------
+# 4. Confusion Matrix
+# -------------------------------
+
+confusionMatrix(pred_log, test_scaled$LABEL)
+
+```
+
+# Random Forest Model
+
+```{r}
+
+set.seed(255)
+
+# -----------------------------------------
+# 1. Fit Random Forest Model with 10-fold CV
+# -----------------------------------------
+
+folds <- createFolds(train_scaled$LABEL, k = 10)
+cv_results <- c()
+
+for(i in 1:10){
+  
+  test_idx <- folds[[i]]
+  train_cv <- train_scaled[-test_idx, ]
+  test_cv  <- train_scaled[test_idx, ]
+  
+  model_rf_cv <- randomForest(
+    LABEL ~ ., 
+    data = train_cv,
+    importance = TRUE,
+    ntree = 500
+  )
+  
+  pred_cv <- predict(model_rf_cv, newdata = test_cv)
+  
+  acc <- mean(pred_cv == test_cv$LABEL)
+  cv_results[i] <- acc
+}
+
+print(cv_results)
+print(mean(cv_results))
+
+# -----------------------------------------
+# 2. Fit final Random Forest Model 
+# -----------------------------------------
+
+
+# Train the model using all predictors
+model_rf <- randomForest(LABEL ~ ., 
+                         data = train_scaled,
+                         importance = TRUE,   # enable variable importance
+                         ntree = 500)         # number of trees (default 500)
+
+# -----------------------------------------
+# 3. Predict on Test Data
+# -----------------------------------------
+pred_rf <- predict(model_rf, 
+                   newdata = test_scaled, 
+                   type = "class")
+
+# -------------------------------
+# 4. ROC Curves
+# -------------------------------
+prob_rf <- predict(model_rf, newdata = test_scaled, type = "prob")[, "Non-HC"]
+roc_rf <- roc(test_scaled$LABEL, prob_rf)
+
+plot(roc_rf, col = "red", lwd = 2,main = "ROC Curves for RF")
+auc(roc_rf)
+
+# -----------------------------------------
+# 5. Confusion Matrix
+# -----------------------------------------
+
+confusionMatrix(pred_rf, test_scaled$LABEL)
+
+
+```
+
+# SVM Model
+```{r}
+
+set.seed(255)
+# -----------------------------------------
+# 1. Fit SVM Model with 10-fold CV
+# -----------------------------------------
+
+folds <- createFolds(train_scaled$LABEL, k = 10)
+cv_results_svm <- c()
+
+for(i in 1:10){
+  
+  test_idx <- folds[[i]]
+  train_cv <- train_scaled[-test_idx, ]
+  test_cv  <- train_scaled[test_idx, ]
+  
+  # Train SVM (RBF kernel)
+  model_svm_cv <- svm(
+    LABEL ~ .,
+    data = train_cv,
+    kernel = "radial",
+    probability = TRUE
+  )
+  
+  # Predict class
+  pred_cv <- predict(model_svm_cv, newdata = test_cv)
+  
+  # Accuracy
+  acc <- mean(pred_cv == test_cv$LABEL)
+  cv_results_svm[i] <- acc
+}
+
+print(cv_results_svm)
+print(mean(cv_results_svm))
+
+# -----------------------------------------
+# 2. Fit final SVM Model (Radial Kernel)
+# -----------------------------------------
+
+
+# Train SVM using radial basis function (RBF) kernel
+model_svm <- svm(LABEL ~ ., 
+                 data = train_scaled,
+                 kernel = "radial",
+                 probability = TRUE)
+
+# -----------------------------------------
+# 2. Predict on Test Data
+# -----------------------------------------
+# Predict class labels
+pred_svm <- predict(model_svm, 
+                    newdata = test_scaled,
+                    type = "class")
+
+# -----------------------------
+# 3. SVM ROC
+# -----------------------------
+prob_svm <- attr(
+  predict(model_svm, newdata = test_scaled, probability = TRUE),
+  "probabilities"
+)[, "Non-HC"]
+
+roc_svm <- roc(test_scaled$LABEL, prob_svm)
+
+plot(roc_svm, col = "green", lwd = 2, main = "ROC Curves for SVM")
+auc(roc_svm)
+
+# -----------------------------------------
+# 4. Confusion Matrix
+# -----------------------------------------
+
+confusionMatrix(pred_svm, test_scaled$LABEL)
+
+```
+
+```{r}
+
+
+# Plot Logistic Regression ROC first (base plot)
+plot(roc_log, col = "blue", lwd = 2, 
+     main = "ROC Curves for Logistic, Random Forest, and SVM")
+
+# Add Random Forest ROC
+plot(roc_rf, col = "red", lwd = 2, add = TRUE)
+
+# Add SVM ROC
+plot(roc_svm, col = "green", lwd = 2, add = TRUE)
+
+# Add Legend
+legend("bottomright",
+       legend = c(
+         paste("Logistic (AUC =", round(auc(roc_log), 3), ")"),
+         paste("Random Forest (AUC =", round(auc(roc_rf), 3), ")"),
+         paste("SVM (AUC =", round(auc(roc_svm), 3), ")")
+       ),
+       col = c("blue", "red", "green"),
+       lwd = 2)
+
+```
+
+
+# Step 16 - Feature Importance and create model with selected feature
+# Logistic Regression Importance
+
+```{r}
+
+# Extract importance
+
+imp <- varImp(model_log)$importance
+
+# Add feature names
+imp$Feature <- rownames(imp)
+
+# Sort by importance
+imp <- imp[order(imp$Overall, decreasing = TRUE), ]
+imp
+# Select top 5
+top5_features_LR <- imp$Feature[1:5]
+top5_features_LR
+
+
+```
+
+```{r}
+
+set.seed(255)
+
+# Add LABEL to selected features
+selected_vars_log <- c("CDGLOBAL", "PTGENDER", "MMSCORE", "LIMMTOTAL", "MH6HEPAT", "LABEL")
+
+train_reduced_log <- train_scaled[, selected_vars_log]
+test_reduced_log  <- test_scaled[, selected_vars_log]
+
+# 10-fold Cross Validation 
+
+ctrl <- trainControl(method = "cv", number = 10)
+
+# -------------------------------
+# 1. Fit Logistic Regression Reduced Model
+# -------------------------------
+
+model_log_reduced <- train(LABEL ~ ., 
+                     data = train_reduced_log,
+                     method = "glm",
+                     family = "binomial",
+                     trControl = ctrl)
+
+
+model_log_reduced 
+
+
+# -------------------------------
+# 2. Predict on Test Data
+# -------------------------------
+# Predict probabilities for the positive class (Non-HC)
+
+prob_log_reduced <- predict(model_log_reduced, 
+                            newdata = test_reduced_log, 
+                            type = "prob")
+
+prob_log_reduced <- prob_log_reduced[ , "Non-HC"]
+
+# Convert probabilities to class labels using 0.5 threshold
+
+pred_log_reduced <- ifelse(prob_log_reduced > 0.5, "Non-HC", "HC")
+pred_log_reduced <- factor(pred_log_reduced, levels = levels(test_reduced_log$LABEL))
+
+# -------------------------------
+# 3. ROC Curves
+# -------------------------------
+roc_log_reduced <- roc(test_reduced_log$LABEL, prob_log_reduced)
+
+plot(roc_log_reduced, col = "purple", lwd = 2,
+     main = "ROC - Reduced Logistic Regression")
+auc(roc_log_reduced)
+
+# -------------------------------
+# 4. Confusion Matrix
+# -------------------------------
+
+confusionMatrix(pred_log_reduced, test_reduced_log$LABEL)
+
+
+```
+
+
+# Random Forest Feature Importance
+
+```{r}
+
+importance_df <- data.frame(
+  Feature = rownames(importance(model_rf)),
+  importance(model_rf)
+)
+
+# Sort by Gini importance
+importance_df <- importance_df[order(importance_df$MeanDecreaseGini, decreasing = TRUE), ]
+
+importance_df
+
+# Select top 5 features
+top5_features_RF <- importance_df$Feature[1:5]
+top5_features_RF
+
+```
+
+
+
+
+```{r}
+set.seed(255)
+
+# Add LABEL to selected features
+selected_vars <- c(top5_features_RF, "LABEL")
+
+train_reduced <- train_scaled[, selected_vars]
+test_reduced  <- test_scaled[, selected_vars]
+
+# -----------------------------------------
+# 1. Fit Random Forest Reduced Model with 10-fold CV
+# -----------------------------------------
+
+
+folds <- createFolds(train_reduced$LABEL, k = 10)
+cv_results <- c()
+
+for(i in 1:10){
+  
+  test_idx <- folds[[i]]
+  train_cv <- train_reduced[-test_idx, ]
+  test_cv  <- train_reduced[test_idx, ]
+  
+  model_rf_cv_reduced <- randomForest(
+    LABEL ~ ., 
+    data = train_cv,
+    importance = TRUE,
+    ntree = 500
+  )
+  
+  pred_cv <- predict(model_rf_cv_reduced, newdata = test_cv)
+  
+  acc <- mean(pred_cv == test_cv$LABEL)
+  cv_results[i] <- acc
+}
+
+print(cv_results)
+print(mean(cv_results))
+
+
+# -----------------------------------------
+# 2. Fit Random Forest Reduced Model
+# -----------------------------------------
+model_rf_reduced <- randomForest(LABEL ~ ., 
+                                 data = train_reduced,
+                                 importance = TRUE,
+                                 ntree = 500)
+# -----------------------------------------
+# 3. Predict on Test Data
+# -----------------------------------------
+pred_rf_reduced <- predict(model_rf_reduced, newdata = test_reduced, type = "class")
+
+# Predict probability for ROC
+prob_rf_reduced <- predict(model_rf_reduced, newdata = test_reduced, type = "prob")[, "Non-HC"]
+
+# -------------------------------
+# 4. ROC Curves
+# -------------------------------
+roc_rf_reduced <- roc(test_reduced$LABEL, prob_rf_reduced)
+plot(roc_rf_reduced, col = "purple", lwd = 2, main = "ROC - Reduced Random Forest")
+auc(roc_rf_reduced)
+
+# -----------------------------------------
+# 5. Confusion Matrix
+# -----------------------------------------
+confusionMatrix(pred_rf_reduced, test_reduced$LABEL)
+
+```
+
+
+
+# SVM with RF feature Importance
+
+
+```{r}
+
+set.seed(255)
+
+# Add LABEL to selected features
+selected_vars_svm <- c(top5_features_RF, "LABEL")
+
+train_reduced_svm <- train_scaled[, selected_vars_svm]
+test_reduced_svm  <- test_scaled[, selected_vars_svm]
+
+# -----------------------------------------
+# 1. Fit SVM Model with 10-fold CV
+# -----------------------------------------
+
+folds <- createFolds(train_scaled$LABEL, k = 10)
+cv_results_svm <- c()
+
+for(i in 1:10){
+  
+  test_idx <- folds[[i]]
+  train_cv <- train_scaled[-test_idx, ]
+  test_cv  <- train_scaled[test_idx, ]
+  
+  # Train SVM (RBF kernel)
+  model_svm_cv <- svm(
+    LABEL ~ .,
+    data = train_cv,
+    kernel = "radial",
+    probability = TRUE
+  )
+  
+  # Predict class
+  pred_cv <- predict(model_svm_cv, newdata = test_cv)
+  
+  # Accuracy
+  acc <- mean(pred_cv == test_cv$LABEL)
+  cv_results_svm[i] <- acc
+}
+
+print(cv_results_svm)
+print(mean(cv_results_svm))
+
+# -----------------------------------------
+# 2. Train SVM Model Reduced
+# -----------------------------------------
+model_svm_reduced <- svm(LABEL ~ ., 
+                         data = train_reduced_svm,
+                         kernel = "radial",
+                         probability = TRUE)
+
+# -----------------------------------------
+# 2. Predict class labels
+# -----------------------------------------
+pred_svm_reduced <- predict(model_svm_reduced, 
+                            newdata = test_reduced_svm,
+                            type = "class")
+
+# -----------------------------------------
+# 3. Predict probabilities for ROC
+# -----------------------------------------
+prob_svm_reduced <- attr(
+  predict(model_svm_reduced, newdata = test_reduced_svm, probability = TRUE),
+  "probabilities"
+)[, "Non-HC"]
+
+# -----------------------------------------
+# 4. ROC + AUC
+# -----------------------------------------
+roc_svm_reduced <- roc(test_reduced_svm$LABEL, prob_svm_reduced)
+
+plot(roc_svm_reduced, col = "purple", lwd = 2,
+     main = "ROC - Reduced SVM Model")
+auc(roc_svm_reduced)
+
+# -----------------------------------------
+# 5. Confusion Matrix
+# -----------------------------------------
+confusionMatrix(pred_svm_reduced, test_reduced_svm$LABEL)
+
+```
+
+
+```{r}
+
+# -----------------------------------------
+# Plot Reduced Logistic ROC (base plot)
+# -----------------------------------------
+plot(roc_log_reduced, col = "blue", lwd = 2,
+     main = "ROC Curves - Reduced Models Only")
+
+# -----------------------------------------
+# Add Reduced Random Forest ROC
+# -----------------------------------------
+plot(roc_rf_reduced, col = "red", lwd = 2, add = TRUE)
+
+# -----------------------------------------
+# Add Reduced SVM ROC
+# -----------------------------------------
+plot(roc_svm_reduced, col = "green", lwd = 2, add = TRUE)
+
+# -----------------------------------------
+# Add Legend
+# -----------------------------------------
+legend("bottomright",
+       legend = c(
+         paste("Logistic Reduced (AUC =", round(auc(roc_log_reduced), 3), ")"),
+         paste("RF Reduced (AUC =", round(auc(roc_rf_reduced), 3), ")"),
+         paste("SVM Reduced (AUC =", round(auc(roc_svm_reduced), 3), ")")
+       ),
+       col = c("blue", "red", "green"),
+       lwd = 2)
+
+
+```
