@@ -69,7 +69,7 @@ R · tidyverse (dplyr, tidyr, ggplot2) · caret · randomForest · e1071 (SVM) �
 
 ## Author
 
-**Mojgan Khalifeh**, MSc Data Science, Ulster University. Built for COM736 Data Validation and Visualisation (2026).
+**Mojgan Khalifeh**, MSc Data Science, Ulster University. Built for Data Validation and Visualisation (2026).
 
 ## References
 
